@@ -1,8 +1,8 @@
 **Submission Header:** Problem 5 – Autonomous Portfolio Management System
-**Candidate Name:** [Candidate Full Name]
-**Institution & Roll Identifier:** [College Name | Roll Number]
-**GitHub Repository Link:** [Public GitHub Repository URL]
-**Target Commit Hash:** [Exact 7-to-40 character SHA]
+**Candidate Name:** Harshvardhan Singh Thakur
+**Institution & Roll Identifier:** Vellore Institute of Technology | 23BCE10913 | NEOID: G5G2Y3L5
+**GitHub Repository Link:** https://github.com/harsh-2508/yubi-challenge
+**Target Commit Hash:** 9138b58faece1e8744176b2169d17092d037ae12
 
 ## 1. Problem Definition
 Continuous wealth management across 50 heterogeneous client accounts over two years (504 trading days) requires balancing risk-adjusted returns with unbreakable suitability and regulatory invariants. Market shocks, credit downgrades, ESG controversies, corrupted ticks, mid-horizon Investment Policy Statement (IPS) updates, and faulty upstream AI proposals must never produce compliance breaches, overdrafts, or unsuitable trades.
