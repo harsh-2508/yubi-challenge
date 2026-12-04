@@ -1,52 +1,54 @@
 # Yubi Autonomous Portfolio Management System (Problem 5)
 
-An enterprise-grade multi-agent asset management platform engineered to continuously manage **50 heterogeneous client accounts** over a **2-year (504 trading days) horizon** with **zero compliance breaches**, **zero unsuitable trades**, and a **tamper-evident SHA-256 hash-chained audit trail**.
+An enterprise-grade multi-agent asset management platform engineered to continuously manage **50 heterogeneous client accounts** over a **2-year (504 trading days) horizon** with **zero compliance breaches**, **zero unsuitable trades**, independent post-trade oracle verification, and a **SHA-256 + HMAC-checkpointed audit trail**.
 
 ---
 
 ## One-Command Execution Routine
 
-Run the complete 50-account × 504-day simulation, invariant verification, and HTML/JSON dashboard export in under 10 seconds:
+Run the complete 50-account × 504-day simulation, independent oracle audit, benchmark comparison, and HTML/JSON dashboard export in ~6 seconds:
 
 ```bash
 make run
 ```
 
-Or via Docker (strictly pinned `python:3.13.2-slim` image):
+Or via Docker (pinned `python:3.13.2-slim` image):
 
 ```bash
 make docker-build && make docker-run
 ```
 
 Additional commands:
-- `make test` — Run the full `pytest` unit, edge-case, adversarial, and multi-seed invariant suite.
+- `make test` — Run the 21-test `pytest` suite (unit, adversarial, gradient checks, concurrency, audit tampering, 100 randomized property trials, and multi-seed 50-account invariants).
 - `make adversarial` — Execute the 50-account × 2-year simulation with `RogueProposerAgent` actively injecting toxic, restricted, and malformed trades.
-- `make benchmark` — Run both standard and adversarial benchmarks back-to-back and report latency percentiles (`p50`/`p95`/`p99`) and throughput (`account-days/sec`).
+- `make benchmark` — Run both standard and adversarial benchmarks back-to-back with Time-Weighted Return (TWR) vs. Passive 60/40 Benchmark comparison and latency percentiles.
 
 ---
 
 ## Architectural Execution Flow
 
-Each trading day $t \in [0, 503]$, the orchestrator coordinates five specialized, decoupled agents across all 50 client accounts:
+Each trading day $t \in [0, 503]$, the orchestrator coordinates six decoupled components across all 50 client accounts:
 
-```
+```text
 MarketSnapshot(t)
    │
    ▼
-[1. MarketRegimeAgent]         ──▶ Sanitizes NaN/negative/outlier ticks, updates 63-day Ledoit-Wolf
-   │                               covariance & Bayesian shrinkage returns, infers macro regime
+[1. MarketRegimeAgent]          ──▶ Sanitizes NaN/negative/outlier ticks, updates 63-day Ledoit-Wolf
+   │                                covariance & causally infers macro regime (zero hidden-state leakage)
    ▼
-[2. ClientMandateAgent]        ──▶ Evaluates live IPS suitability per account (rating floors, ESG,
-   │                               accredited flags, concentration, cash floor, ex-ante vol/VaR)
+[2. ClientMandateAgent]         ──▶ Evaluates live IPS suitability per account (rating floors, ESG,
+   │                                accredited flags, concentration, cash floor, ex-ante vol/VaR)
    ▼
-[3. Strategist Agents]         ──▶ QuantStrategistAgent (convex SLSQP MVO + turnover penalty) &
-   │                               FixedIncomeAgent (duration/YTM tilts); RogueProposerAgent in stress mode
+[3. Strategist Agents]          ──▶ QuantStrategistAgent (vectorized convex SLSQP MVO + L1 turnover
+   │                                projection) & FixedIncomeAgent; RogueProposerAgent in stress mode
    ▼
-[4. ComplianceGuardAgent]      ──▶ Non-bypassable zero-trust gate checking INV-01..INV-11 pre- & post-trade;
-   │                               rejects breaches and synthesizes deterministic remediation orders
+[4. ComplianceGuardAgent]       ──▶ Non-bypassable zero-trust gate checking INV-01..INV-11 pre- & post-trade;
+   │                                rejects breaches and synthesizes deterministic remediation orders
    ▼
-[5. ExecutionLedgerAgent]      ──▶ Atomic double-entry commit with idempotency keys, spread + sqrt(ADV)
-                                   impact, cash conservation check, rollback, & SHA-256 audit chaining
+[5. ExecutionLedgerAgent]       ──▶ Thread-safe account locks, atomic double-entry commit, idempotency,
+   │                                spread + sqrt(ADV) slippage, rollback, & SHA-256 + HMAC checkpoints
+   ▼
+[6. IndependentComplianceOracle]──▶ Standalone post-execution verifier auditing realized state & fills
 ```
 
 ---
@@ -63,22 +65,15 @@ yubi/
 ├── Makefile                  # Single-command run, test, adversarial, benchmark, docker targets
 ├── src/
 │   ├── cli.py                # CLI entrypoint (`run`, `benchmark`)
-│   ├── domain/               # Enums, Pydantic models, Ledoit-Wolf & risk/return math
-│   ├── market/               # 24-instrument universe & regime-switching stochastic simulator
+│   ├── domain/               # Enums, Pydantic models, Ledoit-Wolf/TWR/CVaR math, IndependentComplianceOracle
+│   ├── market/               # 24-instrument universe & regime-switching ex-dividend stochastic simulator
 │   ├── accounts/             # 50-client profile generator & mid-horizon IPS/cashflow events
 │   ├── agents/               # MarketRegime, ClientMandate, Quant/FixedIncome/Rogue Strategists, ComplianceGuard
-│   ├── ledger/               # Atomic double-entry ExecutionLedgerAgent & SHA-256 audit chain
-│   └── simulation/           # Orchestrator, console summary, JSON telemetry & HTML dashboard
+│   ├── ledger/               # Account-locked ExecutionLedgerAgent, rollback, & SHA-256 + HMAC audit chain
+│   └── simulation/           # Orchestrator, passive 60/40 benchmark, console summary, JSON & HTML dashboard
 └── tests/
     ├── test_unit.py          # Math, tick sanitization, idempotency, atomic rollback tests
     ├── test_adversarial.py   # Rogue proposer blocking & bond downgrade remediation tests
-    └── test_invariants.py    # 50-account x 504-day standard, adversarial, & out-of-sample seed proofs
+    ├── test_invariants.py    # 50-account x 504-day standard, adversarial, & out-of-sample seed proofs
+    └── test_property_and_security.py  # Numerical grad checks, 11-invariant oracle, concurrency, tampering, 100-trial fuzz
 ```
-
----
-
-## Generated Artifacts
-
-After running `make run`, inspect:
-- `reports/simulation_report.json` — Machine-readable telemetry, latency percentiles, and per-account risk metrics.
-- `reports/dashboard.html` — Self-contained interactive HTML compliance matrix and aggregate AUM trajectory.

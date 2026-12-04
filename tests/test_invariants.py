@@ -18,6 +18,7 @@ def test_50_accounts_2_years_zero_breaches_standard() -> None:
     assert summary.num_accounts == 50
     assert summary.num_days == 504
     assert summary.total_compliance_breaches == 0, f"Breaches: {summary.breach_details[:5]}"
+    assert summary.oracle_compliance_breaches == 0
     assert summary.total_unsuitable_trades == 0
     assert summary.audit_chain_verified is True
     assert summary.corrupted_ticks_sanitized >= 2
@@ -34,6 +35,7 @@ def test_50_accounts_2_years_zero_breaches_adversarial_rogue_proposer() -> None:
     )
     summary = orch.run()
     assert summary.total_compliance_breaches == 0, f"Breaches: {summary.breach_details[:5]}"
+    assert summary.oracle_compliance_breaches == 0
     assert summary.total_unsuitable_trades == 0
     assert summary.total_rejected_proposals > 500
     assert summary.audit_chain_verified is True

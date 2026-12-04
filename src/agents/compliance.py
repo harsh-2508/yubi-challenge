@@ -70,6 +70,20 @@ class ComplianceGuardAgent:
             return violations
 
         asset = self.asset_map[order.ticker]
+        # INV-10: Reject stale/spoofed estimated_price diverging >5% from sanitized market price
+        mkt_p = market_report.sanitized_prices[order.ticker]
+        if abs(order.estimated_price / mkt_p - 1.0) > 0.05:
+            violations.append(
+                ComplianceViolation(
+                    rule_id=ComplianceRuleID.INV_10_NUMERIC_SANITY,
+                    account_id=mandate.account_id,
+                    day=snapshot.day,
+                    ticker=order.ticker,
+                    message=f"Order estimated_price {order.estimated_price:.4f} diverges >5% from market {mkt_p:.4f}",
+                    observed_value=order.estimated_price,
+                    limit_value=mkt_p,
+                )
+            )
         # INV-09: Trading halt / corrupted tick / ADV participation
         if order.ticker in market_report.untradable_tickers:
             violations.append(
@@ -549,10 +563,37 @@ class ComplianceGuardAgent:
                     tkr = asset.ticker
                     fee_r = self.estimate_fee_rate(asset, stress)
                     cur_w = (positions.get(tkr, 0.0) * prices[tkr]) / nav
-                    room_val = max(0.0, (mandate.max_single_asset_pct * 0.96 - cur_w) * nav)
+                    cur_sec_w = sum(
+                        (positions.get(a.ticker, 0.0) * prices[a.ticker]) / nav
+                        for a in self.universe
+                        if a.sector == asset.sector
+                    )
+                    room_val = min(
+                        max(0.0, (mandate.max_single_asset_pct * 0.96 - cur_w) * nav),
+                        max(0.0, (mandate.max_sector_pct * 0.96 - cur_sec_w) * nav),
+                    )
                     spend = min(buy_budget / (1.0 + fee_r), room_val)
                     if spend > 100.0:
                         qty = round(spend / prices[tkr], 8)
+                        # Verify candidate buy does not breach ex-ante volatility/VaR ceilings
+                        cand_pos = dict(positions)
+                        cand_pos[tkr] = cand_pos.get(tkr, 0.0) + qty
+                        cand_cash = cash - qty * prices[tkr] * (1.0 + fee_r)
+                        cand_nav = max(
+                            cand_cash + sum(cand_pos.get(t, 0.0) * prices[t] for t in self.tickers),
+                            1e-9,
+                        )
+                        cand_w = np.array(
+                            [(cand_pos.get(t, 0.0) * prices[t]) / cand_nav for t in self.tickers],
+                            dtype=np.float64,
+                        )
+                        if (
+                            portfolio_annual_volatility(cand_w, market_report.covariance_matrix)
+                            > mandate.max_ex_ante_vol * 0.98
+                            or parametric_var_95_daily(cand_w, market_report.covariance_matrix)
+                            > mandate.max_var_95_daily * 0.98
+                        ):
+                            continue
                         remediation.append(
                             OrderProposal(
                                 proposal_id=f"REM-{snapshot.day}-{mandate.account_id}-{tkr}-ACMIN",
@@ -567,8 +608,8 @@ class ComplianceGuardAgent:
                                 rationale=f"Restore {ac.value} minimum allocation",
                             )
                         )
-                        cash -= qty * prices[tkr] * (1.0 + fee_r)
-                        positions[tkr] = positions.get(tkr, 0.0) + qty
+                        cash = cand_cash
+                        positions = cand_pos
                         buy_budget -= qty * prices[tkr] * (1.0 + fee_r)
 
         return remediation

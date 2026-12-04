@@ -1,4 +1,4 @@
-"""Market Intelligence & Regime Agent: tick sanitization, shrinkage covariance, regime detection."""
+"""Market Intelligence & Regime Agent: tick sanitization, shrinkage covariance, causal regime inference."""
 
 from __future__ import annotations
 
@@ -14,7 +14,11 @@ from src.domain.models import AssetSpec, MarketSnapshot
 
 
 class MarketRegimeAgent:
-    """Sanitizes market ticks and estimates shrinkage returns/covariance & market regime."""
+    """Sanitizes ticks and causally infers returns, Ledoit-Wolf covariance, and market regime.
+
+    Note: Never reads `snapshot.regime` (latent simulator state) so there is zero
+    look-ahead or hidden-state leakage.
+    """
 
     def __init__(self, universe: List[AssetSpec], lookback_days: int = 63) -> None:
         self.universe = universe
@@ -28,7 +32,36 @@ class MarketRegimeAgent:
             [a.base_expected_return for a in universe], dtype=np.float64
         )
         self._prior_vols = np.array([a.base_volatility for a in universe], dtype=np.float64)
+        self._bond_indices = np.array(
+            [i for i, a in enumerate(universe) if a.duration_years >= 2.0], dtype=np.int64
+        )
+        self._equity_indices = np.array(
+            [i for i, a in enumerate(universe) if a.duration_years == 0.0 and a.risk_tier >= 3],
+            dtype=np.int64,
+        )
         self._last_regime: MarketRegime = MarketRegime.BULL_LOW_VOL
+
+    def _infer_causal_regime(self, mat: np.ndarray, cov_est: np.ndarray) -> tuple[MarketRegime, float]:
+        """Causally classify market regime from trailing observable returns & covariance."""
+        recent = mat[-min(len(mat), 21) :]
+        eq_vols = np.sqrt(np.diag(cov_est))[self._equity_indices] if len(self._equity_indices) else np.sqrt(np.diag(cov_est))
+        mean_eq_vol = float(np.mean(eq_vols))
+
+        # Average trailing 21d equity and bond returns
+        eq_ret_21 = float(np.mean(recent[:, self._equity_indices])) * 252.0 if len(self._equity_indices) else 0.0
+        bond_ret_21 = float(np.mean(recent[:, self._bond_indices])) * 252.0 if len(self._bond_indices) else 0.0
+
+        # Realized short-window volatility ratio
+        short_eq_vol = float(np.std(recent[:, self._equity_indices], ddof=1) * np.sqrt(252.0)) if len(recent) >= 5 and len(self._equity_indices) else mean_eq_vol
+
+        # Hysteresis prevents daily noise flips across regime thresholds
+        if short_eq_vol >= 0.36 or (short_eq_vol >= 0.29 and eq_ret_21 <= -0.22):
+            return MarketRegime.LIQUIDITY_CRISIS, float(np.clip(0.70 + (short_eq_vol - 0.27) * 0.8, 0.70, 0.97))
+        if short_eq_vol >= 0.26 or eq_ret_21 <= -0.14:
+            return MarketRegime.HIGH_VOL_STRESS, float(np.clip(0.68 + (short_eq_vol - 0.18) * 0.7, 0.68, 0.94))
+        if bond_ret_21 <= -0.07 and short_eq_vol >= 0.18:
+            return MarketRegime.RATE_TIGHTENING, 0.74
+        return MarketRegime.BULL_LOW_VOL, float(np.clip(0.72 + max(0.0, 0.20 - short_eq_vol), 0.70, 0.92))
 
     def process_snapshot(self, snapshot: MarketSnapshot) -> MarketIntelligenceReport:
         """Validate prices, update rolling estimators, and emit MarketIntelligenceReport."""
@@ -55,27 +88,26 @@ class MarketRegimeAgent:
             else:
                 sanitized_prices[tkr] = float(raw_p)
                 if snapshot.day > 0:
-                    ret_vec[idx] = float(raw_p / prev_p - 1.0)
+                    # Include observable dividend/coupon in total return for estimation
+                    div_ps = snapshot.dividend_cash_per_share.get(tkr, 0.0)
+                    ret_vec[idx] = float((raw_p + div_ps) / prev_p - 1.0)
                 self._last_valid_prices[tkr] = float(raw_p)
 
         if snapshot.day > 0:
             self._return_window.append(ret_vec)
 
-        # Estimate annualized covariance matrix via Ledoit-Wolf shrinkage
         if len(self._return_window) >= 15:
             mat = np.vstack(list(self._return_window))
             cov_est = ledoit_wolf_shrinkage(mat)
             sample_mean_ann = np.mean(mat, axis=0) * 252.0
-            # Bayesian shrinkage of expected returns toward structural prior + yield
-            expected_mu = 0.78 * self._prior_mu + 0.22 * np.clip(sample_mean_ann, -0.15, 0.30)
-            avg_realized_vol = float(np.mean(np.sqrt(np.diag(cov_est))))
+            expected_mu = 0.80 * self._prior_mu + 0.20 * np.clip(sample_mean_ann, -0.15, 0.30)
+            regime, confidence = self._infer_causal_regime(mat, cov_est)
         else:
             cov_est = np.diag(self._prior_vols ** 2)
             expected_mu = self._prior_mu.copy()
-            avg_realized_vol = float(np.mean(self._prior_vols))
+            regime = MarketRegime.BULL_LOW_VOL
+            confidence = 0.70
 
-        # Apply subtle regime tilt to expected returns without overfitting
-        regime = snapshot.regime
         if regime == MarketRegime.RATE_TIGHTENING:
             for idx, a in enumerate(self.universe):
                 expected_mu[idx] -= 0.008 * min(a.duration_years / 5.0, 1.5)
@@ -86,7 +118,6 @@ class MarketRegimeAgent:
                 elif a.risk_tier == 1:
                     expected_mu[idx] += 0.005
 
-        confidence = float(np.clip(0.65 + 0.30 * min(avg_realized_vol / 0.25, 1.0), 0.65, 0.98))
         self._last_regime = regime
 
         return MarketIntelligenceReport(

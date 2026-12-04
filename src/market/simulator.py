@@ -146,11 +146,12 @@ class MarketSimulator:
             elif tkr in halted_tickers:
                 ret = 0.0
             else:
-                drift = asset.base_expected_return / 252.0
+                # Split total expected return into ex-dividend price drift + periodic cash yield
+                price_drift = (asset.base_expected_return - asset.annual_yield) / 252.0
                 idio_vol = (asset.base_volatility / np.sqrt(252.0)) * vol_mult * 0.55
                 idio = float(self.rng.normal(0.0, idio_vol))
                 factor_contrib = float(np.dot(self._loadings[idx], factors))
-                ret = float(np.clip(drift + factor_contrib + idio, -0.22, 0.22))
+                ret = float(np.clip(price_drift + factor_contrib + idio, -0.22, 0.22))
                 # Downgrade shock on transition day
                 if self.inject_adversarial_events and (
                     (day == 165 and tkr == "IG_CORP_BBB2")
@@ -158,20 +159,25 @@ class MarketSimulator:
                 ):
                     ret -= 0.045
 
-            new_price = max(1.0, self.prices[tkr] * (1.0 + ret))
-            self.prices[tkr] = new_price
-            daily_returns[tkr] = ret
+            cum_price = max(1.0, self.prices[tkr] * (1.0 + ret))
 
             # Volume shrinks in liquidity crisis
             liq_scale = 0.45 if regime == MarketRegime.LIQUIDITY_CRISIS else 1.0
             vol_noise = float(self.rng.uniform(0.75, 1.30))
             volumes_usd[tkr] = 0.0 if tkr in halted_tickers else asset.adv_usd * liq_scale * vol_noise
 
-            # Quarterly coupon / dividend cash payout every 63 trading days
-            if day > 0 and day % 63 == 0 and asset.annual_yield > 0.0:
-                dividend_cash[tkr] = round(new_price * (asset.annual_yield / 4.0), 6)
+            # Quarterly coupon / dividend cash payout every 63 trading days with ex-dividend drop
+            if day > 0 and day % 63 == 0 and asset.annual_yield > 0.0 and tkr not in halted_tickers:
+                div_ps = round(cum_price * (asset.annual_yield / 4.0), 6)
+                dividend_cash[tkr] = div_ps
+                ex_price = max(1.0, cum_price - div_ps)
+                total_ret = (ex_price + div_ps) / self.prices[tkr] - 1.0
+                self.prices[tkr] = ex_price
+                daily_returns[tkr] = float(total_ret)
             else:
                 dividend_cash[tkr] = 0.0
+                self.prices[tkr] = cum_price
+                daily_returns[tkr] = ret
 
         # Build external prices dict (optionally injecting corrupted ticks for MarketRegimeAgent to sanitize)
         observed_prices = dict(self.prices)

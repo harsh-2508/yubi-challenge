@@ -36,7 +36,16 @@ def main(argv: list[str] | None = None) -> int:
         print_console_summary(summary)
         json_p, html_p = export_reports(summary, args.output_dir)
         print(f"Reports exported: {json_p} , {html_p}")
-        return 0 if (summary.total_compliance_breaches == 0 and summary.total_unsuitable_trades == 0 and summary.audit_chain_verified) else 1
+        return (
+            0
+            if (
+                summary.total_compliance_breaches == 0
+                and summary.oracle_compliance_breaches == 0
+                and summary.total_unsuitable_trades == 0
+                and summary.audit_chain_verified
+            )
+            else 1
+        )
 
     # Benchmark across both standard and adversarial modes
     for adv in (False, True):
@@ -48,7 +57,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         summary = orch.run()
         print_console_summary(summary)
-        if summary.total_compliance_breaches > 0 or summary.total_unsuitable_trades > 0:
+        if (
+            summary.total_compliance_breaches > 0
+            or summary.oracle_compliance_breaches > 0
+            or summary.total_unsuitable_trades > 0
+            or not summary.audit_chain_verified
+        ):
             return 1
     return 0
 

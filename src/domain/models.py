@@ -159,3 +159,12 @@ class AuditRecord(BaseModel):
     payload_summary: str
     prev_hash: str
     record_hash: str
+
+
+class AuditCheckpoint(BaseModel):
+    """Periodic HMAC-SHA256 checkpoint anchoring a prefix of the audit chain."""
+
+    checkpoint_seq: int
+    up_to_audit_seq: int
+    head_hash: str
+    hmac_signature: str

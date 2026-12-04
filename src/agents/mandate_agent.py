@@ -18,8 +18,8 @@ class ClientMandateAgent:
     def __init__(
         self,
         universe: List[AssetSpec],
-        rebalance_cadence_days: int = 10,
-        drift_threshold: float = 0.02,
+        rebalance_cadence_days: int = 21,
+        drift_threshold: float = 0.035,
     ) -> None:
         self.universe = universe
         self.tickers = [a.ticker for a in universe]
