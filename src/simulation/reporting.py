@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import html
 import json
 from pathlib import Path
 from typing import List, Sequence
 
 from src.simulation.orchestrator import SimulationSummary
+
+
+def _safe_json_for_script(obj: object) -> str:
+    """Serialize JSON safely for inline <script> blocks without </script> XSS breakouts."""
+    return (
+        json.dumps(obj)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def print_console_summary(summary: SimulationSummary) -> None:
@@ -162,20 +173,21 @@ def export_reports(summary: SimulationSummary, output_dir: str | Path) -> tuple[
         reg_rects.append(f'<rect x="{rx:.1f}" y="12" width="{max(rw, 1.2):.2f}" height="34" fill="{col}" />')
     regime_svg = "".join(reg_rects)
 
-    # Chart 8: Asset-Class Allocation Horizontal Bars
+    # Chart 8: Asset-Class Allocation Horizontal Bars (HTML-escaped keys)
     ac_bars_html = "".join(
-        f'<div class="bar-row"><span class="bar-lbl">{k}</span>'
-        f'<div class="bar-track"><div class="bar-fill" style="width:{min(100.0, v):.1f}%"></div></div>'
-        f'<span class="bar-val">{v:.2f}%</span></div>'
+        f'<div class="bar-row"><span class="bar-lbl">{html.escape(str(k))}</span>'
+        f'<div class="bar-track"><div class="bar-fill" style="width:{min(100.0, float(v)):.1f}%"></div></div>'
+        f'<span class="bar-val">{float(v):.2f}%</span></div>'
         for k, v in summary.asset_class_allocation_pct.items()
     )
 
-    accounts_json = json.dumps(summary.account_summaries)
+    accounts_json = _safe_json_for_script(summary.account_summaries)
 
-    html = f"""<!doctype html>
+    html_doc = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;" />
 <title>Yubi Autonomous Portfolio Management Dashboard</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1020; color: #e6ebf5; margin: 24px; line-height: 1.45; }}
@@ -288,18 +300,36 @@ function renderTable() {{
   const prof = document.getElementById('profileFilter').value;
   const q = document.getElementById('searchBox').value.trim().toLowerCase();
   const body = document.getElementById('acctBody');
-  const rows = ACCOUNTS.filter(a => (prof === 'all' || a.risk_profile === prof) && (!q || a.account_id.toLowerCase().includes(q)));
-  body.innerHTML = rows.map(a => `<tr>
-    <td>${{a.account_id}}</td><td>${{a.risk_profile}}</td>
-    <td>$${{Number(a.initial_nav).toLocaleString()}}</td><td>$${{Number(a.final_nav).toLocaleString()}}</td>
-    <td>${{a.twr_pct >= 0 ? '+' : ''}}${{a.twr_pct.toFixed(2)}}%</td>
-    <td>${{a.annualized_return_pct >= 0 ? '+' : ''}}${{a.annualized_return_pct.toFixed(2)}}%</td>
-    <td>${{a.annualized_vol_pct.toFixed(2)}}%</td>
-    <td>${{a.sharpe.toFixed(3)}}</td><td>${{a.sortino.toFixed(3)}}</td>
-    <td>${{a.max_drawdown_pct.toFixed(2)}}%</td><td>${{a.hist_cvar95_daily_pct.toFixed(2)}}%</td>
-    <td>${{a.annualized_turnover_pct.toFixed(1)}}%</td><td>$${{Number(a.cumulative_fees).toLocaleString()}}</td>
-    <td class="${{a.breaches === 0 ? 'ok' : 'warn'}}">${{a.breaches}}</td>
-  </tr>`).join('');
+  const rows = ACCOUNTS.filter(a => (prof === 'all' || a.risk_profile === prof) && (!q || String(a.account_id).toLowerCase().includes(q)));
+  body.textContent = '';
+  for (const a of rows) {{
+    const tr = document.createElement('tr');
+    const cells = [
+      String(a.account_id),
+      String(a.risk_profile),
+      '$' + Number(a.initial_nav).toLocaleString(),
+      '$' + Number(a.final_nav).toLocaleString(),
+      (a.twr_pct >= 0 ? '+' : '') + Number(a.twr_pct).toFixed(2) + '%',
+      (a.annualized_return_pct >= 0 ? '+' : '') + Number(a.annualized_return_pct).toFixed(2) + '%',
+      Number(a.annualized_vol_pct).toFixed(2) + '%',
+      Number(a.sharpe).toFixed(3),
+      Number(a.sortino).toFixed(3),
+      Number(a.max_drawdown_pct).toFixed(2) + '%',
+      Number(a.hist_cvar95_daily_pct).toFixed(2) + '%',
+      Number(a.annualized_turnover_pct).toFixed(1) + '%',
+      '$' + Number(a.cumulative_fees).toLocaleString(),
+      String(a.breaches),
+    ];
+    cells.forEach((txt, idx) => {{
+      const td = document.createElement('td');
+      td.textContent = txt;
+      if (idx === cells.length - 1) {{
+        td.className = a.breaches === 0 ? 'ok' : 'warn';
+      }}
+      tr.appendChild(td);
+    }});
+    body.appendChild(tr);
+  }}
 }}
 document.getElementById('profileFilter').addEventListener('change', renderTable);
 document.getElementById('searchBox').addEventListener('input', renderTable);
@@ -307,5 +337,5 @@ renderTable();
 </script>
 </body>
 </html>"""
-    html_path.write_text(html, encoding="utf-8")
+    html_path.write_text(html_doc, encoding="utf-8")
     return json_path, html_path

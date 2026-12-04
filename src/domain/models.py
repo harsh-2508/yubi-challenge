@@ -1,9 +1,10 @@
-"""Typed domain models for assets, client mandates, orders, compliance, and ledger state."""
+"""Typed domain models with strict Pydantic schema, boundary, and finite-numeric validation."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
-from pydantic import BaseModel, Field
+import math
+from typing import Annotated, Dict, List, Optional, Tuple
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from src.domain.enums import (
     AssetClass,
@@ -13,158 +14,231 @@ from src.domain.enums import (
     OrderSide,
     RiskProfile,
 )
+from src.security.tokens import ComplianceApprovalToken
+
+
+def _require_finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite floating-point value rejected: {value}")
+    return float(value)
+
+
+def _strip_control_chars(value: str) -> str:
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("Control characters (including CR/LF/NUL) are prohibited")
+    return value
+
+
+FiniteFloat = Annotated[float, AfterValidator(_require_finite)]
+SafeStr = Annotated[str, AfterValidator(_strip_control_chars)]
+
+_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,64}$"
+_TICKER_PATTERN = r"^[A-Z0-9_]{1,24}$"
 
 
 class AssetSpec(BaseModel):
     """Static and dynamic attributes of a tradable instrument."""
 
-    ticker: str
-    name: str
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    ticker: SafeStr = Field(pattern=_TICKER_PATTERN)
+    name: SafeStr = Field(min_length=1, max_length=128)
     asset_class: AssetClass
-    sector: str
+    sector: SafeStr = Field(min_length=1, max_length=64)
     risk_tier: int = Field(ge=1, le=5)
     credit_rating: CreditRating = CreditRating.NR
-    duration_years: float = Field(default=0.0, ge=0.0)
-    annual_yield: float = Field(default=0.0, ge=0.0)
-    base_expected_return: float
-    base_volatility: float = Field(gt=0.0)
-    adv_usd: float = Field(gt=0.0)
-    bid_ask_bps: float = Field(ge=0.0)
+    duration_years: FiniteFloat = Field(default=0.0, ge=0.0, le=100.0)
+    annual_yield: FiniteFloat = Field(default=0.0, ge=0.0, le=1.0)
+    base_expected_return: FiniteFloat = Field(ge=-1.0, le=2.0)
+    base_volatility: FiniteFloat = Field(gt=0.0, le=5.0)
+    adv_usd: FiniteFloat = Field(gt=0.0, le=1e13)
+    bid_ask_bps: FiniteFloat = Field(ge=0.0, le=5_000.0)
     esg_controversial: bool = False
-    esg_tag: Optional[str] = None
+    esg_tag: Optional[SafeStr] = Field(default=None, max_length=64)
     accredited_only: bool = False
     is_halted: bool = False
 
 
 class MarketSnapshot(BaseModel):
-    """Point-in-time market state for a single simulation day."""
+    """Point-in-time market state for a single simulation day (bounded against resource exhaustion)."""
 
-    day: int = Field(ge=0)
+    model_config = ConfigDict(extra="forbid")
+
+    day: int = Field(ge=0, le=10_000)
     regime: MarketRegime
-    prices: Dict[str, float]
-    daily_returns: Dict[str, float]
-    volumes_usd: Dict[str, float]
-    yields: Dict[str, float]
-    credit_ratings: Dict[str, CreditRating]
-    esg_flags: Dict[str, bool]
-    halted_tickers: List[str] = Field(default_factory=list)
-    corrupted_tickers: List[str] = Field(default_factory=list)
-    dividend_cash_per_share: Dict[str, float] = Field(default_factory=dict)
+    prices: Dict[str, float] = Field(max_length=500)
+    daily_returns: Dict[str, float] = Field(max_length=500)
+    volumes_usd: Dict[str, float] = Field(max_length=500)
+    yields: Dict[str, float] = Field(max_length=500)
+    credit_ratings: Dict[str, CreditRating] = Field(max_length=500)
+    esg_flags: Dict[str, bool] = Field(max_length=500)
+    halted_tickers: List[SafeStr] = Field(default_factory=list, max_length=500)
+    corrupted_tickers: List[SafeStr] = Field(default_factory=list, max_length=500)
+    dividend_cash_per_share: Dict[str, float] = Field(default_factory=dict, max_length=500)
 
 
 class ClientMandate(BaseModel):
     """Investment Policy Statement (IPS) and hard compliance constraints for a client account."""
 
-    account_id: str
-    client_name: str
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    client_name: SafeStr = Field(min_length=1, max_length=128)
     risk_profile: RiskProfile
-    risk_aversion: float = Field(gt=0.0)
+    risk_aversion: FiniteFloat = Field(gt=0.0, le=100.0)
     max_risk_tier: int = Field(ge=1, le=5)
     accredited_investor: bool = False
     esg_strict: bool = False
     min_credit_rating: CreditRating = CreditRating.BB
-    max_single_asset_pct: float = Field(gt=0.0, le=1.0)
-    max_sector_pct: float = Field(gt=0.0, le=1.0)
-    min_cash_pct: float = Field(ge=0.0, lt=1.0)
-    max_ex_ante_vol: float = Field(gt=0.0)
-    max_var_95_daily: float = Field(gt=0.0)
-    max_daily_turnover: float = Field(gt=0.0, le=2.0)
-    max_adv_participation: float = Field(gt=0.0, le=1.0)
-    restricted_tickers: List[str] = Field(default_factory=list)
-    excluded_esg_tags: List[str] = Field(default_factory=list)
-    asset_class_min: Dict[AssetClass, float] = Field(default_factory=dict)
-    asset_class_max: Dict[AssetClass, float] = Field(default_factory=dict)
-    target_duration_years: Optional[float] = None
+    max_single_asset_pct: FiniteFloat = Field(gt=0.0, le=1.0)
+    max_sector_pct: FiniteFloat = Field(gt=0.0, le=1.0)
+    min_cash_pct: FiniteFloat = Field(ge=0.0, lt=1.0)
+    max_ex_ante_vol: FiniteFloat = Field(gt=0.0, le=2.0)
+    max_var_95_daily: FiniteFloat = Field(gt=0.0, le=1.0)
+    max_daily_turnover: FiniteFloat = Field(gt=0.0, le=2.0)
+    max_adv_participation: FiniteFloat = Field(gt=0.0, le=1.0)
+    restricted_tickers: List[SafeStr] = Field(default_factory=list, max_length=500)
+    excluded_esg_tags: List[SafeStr] = Field(default_factory=list, max_length=100)
+    asset_class_min: Dict[AssetClass, FiniteFloat] = Field(default_factory=dict, max_length=20)
+    asset_class_max: Dict[AssetClass, FiniteFloat] = Field(default_factory=dict, max_length=20)
+    target_duration_years: Optional[FiniteFloat] = Field(default=None, ge=0.0, le=50.0)
+
+    @field_validator("asset_class_min", "asset_class_max")
+    @classmethod
+    def _validate_weight_bounds(cls, mapping: Dict[AssetClass, float]) -> Dict[AssetClass, float]:
+        for ac, val in mapping.items():
+            if val < 0.0 or val > 1.0:
+                raise ValueError(f"Asset class bound for {ac.value} must be in [0, 1], got {val}")
+        return mapping
 
 
 class OrderProposal(BaseModel):
-    """Proposed trade generated by a strategist or remediation module."""
+    """Proposed trade generated by a strategist, rogue test agent, or remediation module.
 
-    proposal_id: str
-    account_id: str
-    day: int
-    proposer_agent: str
-    ticker: str
+    Note: Intentionally allows untrusted numeric values (e.g., NaN/negative) so
+    ComplianceGuardAgent can exercise and log deterministic pre-trade rejections.
+    Use `StrictOrderProposal` for external API/JSON ingestion boundaries.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: SafeStr = Field(pattern=_ID_PATTERN)
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    day: int = Field(ge=0, le=10_000)
+    proposer_agent: SafeStr = Field(min_length=1, max_length=64)
+    ticker: SafeStr = Field(pattern=_TICKER_PATTERN)
     side: OrderSide
     quantity: float
     estimated_price: float
     is_compliance_remediation: bool = False
-    rationale: str = ""
+    rationale: SafeStr = Field(default="", max_length=256)
+
+
+class StrictOrderProposal(OrderProposal):
+    """Strict external-boundary order schema rejecting NaN, Inf, non-positive, or extreme values."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    quantity: FiniteFloat = Field(gt=0.0, le=1e9)
+    estimated_price: FiniteFloat = Field(gt=0.0, le=1e7)
 
 
 class ComplianceViolation(BaseModel):
-    """Structured violation record emitted by ComplianceGuardAgent."""
+    """Structured violation record emitted by ComplianceGuardAgent or IndependentOracle."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     rule_id: ComplianceRuleID
-    account_id: str
-    day: int
-    ticker: Optional[str] = None
-    message: str
-    observed_value: Optional[float] = None
-    limit_value: Optional[float] = None
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    day: int = Field(ge=0, le=10_000)
+    ticker: Optional[SafeStr] = Field(default=None, max_length=24)
+    message: SafeStr = Field(min_length=1, max_length=512)
+    observed_value: Optional[FiniteFloat] = None
+    limit_value: Optional[FiniteFloat] = None
 
 
 class ComplianceDecision(BaseModel):
-    """Result of ComplianceGuardAgent verification for an account's order batch."""
+    """Result of ComplianceGuardAgent verification bound with an HMAC ComplianceApprovalToken."""
 
-    account_id: str
-    day: int
-    approved_orders: List[OrderProposal]
-    rejected_orders: List[Tuple[OrderProposal, List[ComplianceViolation]]]
-    remediation_orders: List[OrderProposal]
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    day: int = Field(ge=0, le=10_000)
+    approved_orders: List[OrderProposal] = Field(max_length=500)
+    rejected_orders: List[Tuple[OrderProposal, List[ComplianceViolation]]] = Field(max_length=1000)
+    remediation_orders: List[OrderProposal] = Field(max_length=500)
     post_trade_compliant: bool
-    post_trade_violations: List[ComplianceViolation] = Field(default_factory=list)
-    target_weights: Dict[str, float] = Field(default_factory=dict)
+    post_trade_violations: List[ComplianceViolation] = Field(default_factory=list, max_length=500)
+    target_weights: Dict[str, FiniteFloat] = Field(default_factory=dict, max_length=500)
+    approval_token: Optional[ComplianceApprovalToken] = None
 
 
 class Fill(BaseModel):
     """Executed order fill recorded by ExecutionLedgerAgent."""
 
-    fill_id: str
-    idempotency_key: str
-    account_id: str
-    day: int
-    ticker: str
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    fill_id: SafeStr = Field(pattern=_ID_PATTERN)
+    idempotency_key: SafeStr = Field(min_length=1, max_length=160)
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    day: int = Field(ge=0, le=10_000)
+    ticker: SafeStr = Field(pattern=_TICKER_PATTERN)
     side: OrderSide
-    quantity: float
-    execution_price: float
-    gross_notional: float
-    transaction_cost: float
+    quantity: FiniteFloat = Field(gt=0.0, le=1e9)
+    execution_price: FiniteFloat = Field(gt=0.0, le=1e7)
+    gross_notional: FiniteFloat = Field(ge=0.0, le=1e13)
+    transaction_cost: FiniteFloat = Field(ge=0.0, le=1e12)
 
 
 class AccountState(BaseModel):
     """Mutable point-in-time portfolio ledger state for a single client account."""
 
-    account_id: str
-    day: int = 0
-    cash: float
-    positions: Dict[str, float] = Field(default_factory=dict)
-    initial_nav: float
-    nav: float
-    peak_nav: float
-    cumulative_fees: float = 0.0
-    cumulative_turnover: float = 0.0
-    realized_breaches: int = 0
-    daily_nav_history: List[float] = Field(default_factory=list)
-    daily_return_history: List[float] = Field(default_factory=list)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    day: int = Field(default=0, ge=0, le=10_000)
+    cash: FiniteFloat = Field(ge=0.0, le=1e13)
+    positions: Dict[str, FiniteFloat] = Field(default_factory=dict, max_length=500)
+    initial_nav: FiniteFloat = Field(gt=0.0, le=1e13)
+    nav: FiniteFloat = Field(ge=0.0, le=1e13)
+    peak_nav: FiniteFloat = Field(ge=0.0, le=1e13)
+    cumulative_fees: FiniteFloat = Field(default=0.0, ge=0.0, le=1e13)
+    cumulative_turnover: FiniteFloat = Field(default=0.0, ge=0.0, le=1e9)
+    realized_breaches: int = Field(default=0, ge=0)
+    daily_nav_history: List[FiniteFloat] = Field(default_factory=list, max_length=10_005)
+    daily_return_history: List[FiniteFloat] = Field(default_factory=list, max_length=10_005)
+
+    @field_validator("positions")
+    @classmethod
+    def _validate_non_negative_positions(cls, pos: Dict[str, float]) -> Dict[str, float]:
+        for tkr, qty in pos.items():
+            if qty < 0.0:
+                raise ValueError(f"Negative position quantity for {tkr}: {qty}")
+        return pos
 
 
 class AuditRecord(BaseModel):
-    """Hash-chained immutable audit log entry."""
+    """Hash-chained immutable audit log entry with correlation ID and UTC timestamp."""
 
-    seq: int
-    day: int
-    account_id: str
-    event_type: str
-    payload_summary: str
-    prev_hash: str
-    record_hash: str
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    seq: int = Field(ge=0)
+    day: int = Field(ge=0, le=10_000)
+    timestamp_utc: SafeStr = Field(min_length=10, max_length=40)
+    correlation_id: SafeStr = Field(min_length=4, max_length=64)
+    account_id: SafeStr = Field(pattern=_ID_PATTERN)
+    event_type: SafeStr = Field(min_length=1, max_length=64)
+    payload_summary: SafeStr = Field(max_length=1024)
+    prev_hash: SafeStr = Field(pattern=r"^[a-f0-9]{64}$")
+    record_hash: SafeStr = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class AuditCheckpoint(BaseModel):
     """Periodic HMAC-SHA256 checkpoint anchoring a prefix of the audit chain."""
 
-    checkpoint_seq: int
-    up_to_audit_seq: int
-    head_hash: str
-    hmac_signature: str
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    checkpoint_seq: int = Field(ge=0)
+    up_to_audit_seq: int = Field(ge=0)
+    head_hash: SafeStr = Field(pattern=r"^[a-f0-9]{64}$")
+    hmac_signature: SafeStr = Field(pattern=r"^[a-f0-9]{64}$")

@@ -23,6 +23,7 @@ from src.domain.models import (
 )
 from src.ledger.engine import ExecutionLedgerAgent
 from src.market.universe import build_default_universe
+from src.security.tokens import issue_approval_token
 
 
 def test_ledoit_wolf_positive_definite_and_symmetric() -> None:
@@ -87,7 +88,8 @@ def test_market_agent_quarantines_corrupted_ticks() -> None:
 
 def test_ledger_idempotency_and_atomic_rollback() -> None:
     universe = build_default_universe()
-    ledger = ExecutionLedgerAgent(universe)
+    comp_key = b"unit-test-compliance-signing-key-32b"
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key)
     snap = MarketSnapshot(
         day=1,
         regime=MarketRegime.BULL_LOW_VOL,
@@ -99,6 +101,12 @@ def test_ledger_idempotency_and_atomic_rollback() -> None:
         esg_flags={a.ticker: a.esg_controversial for a in universe},
     )
     rep = MarketRegimeAgent(universe).process_snapshot(snap)
+    mandate = ClientMandate(
+        account_id="ACCT_TEST", client_name="Unit Test", risk_profile=RiskProfile.BALANCED_GROWTH,
+        risk_aversion=4.0, max_risk_tier=3, min_credit_rating=CreditRating.BBB,
+        max_single_asset_pct=0.5, max_sector_pct=0.5, min_cash_pct=0.01,
+        max_ex_ante_vol=0.20, max_var_95_daily=0.04, max_daily_turnover=1.0, max_adv_participation=0.1,
+    )
     state = AccountState(
         account_id="ACCT_TEST",
         day=1,
@@ -126,14 +134,23 @@ def test_ledger_idempotency_and_atomic_rollback() -> None:
         rejected_orders=[],
         remediation_orders=[],
         post_trade_compliant=True,
+        approval_token=issue_approval_token(comp_key, mandate, 1, [order]),
     )
-    fills1 = ledger.execute_batch(state, decision, rep, snap)
+    fills1 = ledger.execute_batch(state, decision, rep, snap, mandate=mandate)
     assert len(fills1) == 1
     cash_after_1 = state.cash
-    # Replay same idempotency key -> blocked!
-    fills2 = ledger.execute_batch(state, decision, rep, snap)
+    # Replay same decision/token -> blocked by token replay guard!
+    fills2 = ledger.execute_batch(state, decision, rep, snap, mandate=mandate)
     assert len(fills2) == 0
     assert state.cash == cash_after_1
+    assert ledger.security_rejections == 1
+
+    # Fresh token with same proposal_id -> blocked by ledger idempotency key!
+    decision_dup = decision.model_copy(
+        update={"approval_token": issue_approval_token(comp_key, mandate, 1, [order])}
+    )
+    fills_dup = ledger.execute_batch(state, decision_dup, rep, snap, mandate=mandate)
+    assert len(fills_dup) == 0
     assert ledger.duplicate_attempts_blocked == 1
 
     # Oversized buy exceeding cash triggers full atomic rollback
@@ -154,8 +171,9 @@ def test_ledger_idempotency_and_atomic_rollback() -> None:
         rejected_orders=[],
         remediation_orders=[],
         post_trade_compliant=True,
+        approval_token=issue_approval_token(comp_key, mandate, 1, [bad_order]),
     )
-    fills3 = ledger.execute_batch(state, bad_decision, rep, snap)
+    fills3 = ledger.execute_batch(state, bad_decision, rep, snap, mandate=mandate)
     assert len(fills3) == 0
     assert state.cash == cash_after_1
     assert ledger.verify_audit_chain() is True

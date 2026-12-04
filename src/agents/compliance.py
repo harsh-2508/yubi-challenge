@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -20,18 +21,28 @@ from src.domain.models import (
     MarketSnapshot,
     OrderProposal,
 )
+from src.security.tokens import issue_approval_token
 
 
 class ComplianceGuardAgent:
     """Deterministic formal invariant verifier and automated safe-remediation gate."""
 
-    def __init__(self, universe: List[AssetSpec]) -> None:
+    MAX_PROPOSALS_PER_BATCH = 500
+
+    def __init__(
+        self,
+        universe: List[AssetSpec],
+        signing_key: bytes | None = None,
+        approval_ttl_seconds: int = 300,
+    ) -> None:
         self.universe = universe
         self.tickers = [a.ticker for a in universe]
         self.asset_map: Dict[str, AssetSpec] = {a.ticker: a for a in universe}
         self.ticker_to_idx: Dict[str, int] = {a.ticker: i for i, a in enumerate(universe)}
         self.n_assets = len(universe)
         self._mandate_helper = ClientMandateAgent(universe)
+        self._signing_key: bytes = signing_key if signing_key is not None else os.urandom(32)
+        self._approval_ttl_seconds: int = max(5, int(approval_ttl_seconds))
 
     def estimate_fee_rate(self, asset: AssetSpec, regime_stress: bool) -> float:
         """Conservative upper-bound fee + half-spread rate for pre-trade cash reservation."""
@@ -50,12 +61,29 @@ class ComplianceGuardAgent:
         """Validate individual order against INV-01, INV-02, INV-07, INV-09, INV-10."""
         violations: List[ComplianceViolation] = []
 
-        # INV-10: Numeric sanity
+        # INV-10: Cross-account / cross-day / numeric sanity checks
+        if order.account_id != mandate.account_id or order.day != snapshot.day:
+            violations.append(
+                ComplianceViolation(
+                    rule_id=ComplianceRuleID.INV_10_NUMERIC_SANITY,
+                    account_id=mandate.account_id,
+                    day=snapshot.day,
+                    ticker=order.ticker,
+                    message=(
+                        f"Order account/day mismatch ({order.account_id}, day={order.day}) "
+                        f"vs target ({mandate.account_id}, day={snapshot.day})"
+                    ),
+                )
+            )
+            return violations
+
         if (
             not math.isfinite(order.quantity)
             or not math.isfinite(order.estimated_price)
             or order.quantity <= 0.0
+            or order.quantity > 1e9
             or order.estimated_price <= 0.0
+            or order.estimated_price > 1e7
             or order.ticker not in self.asset_map
         ):
             violations.append(
@@ -631,6 +659,26 @@ class ComplianceGuardAgent:
         rejected: List[Tuple[OrderProposal, List[ComplianceViolation]]] = []
         seen_ids = set()
 
+        # Resource-exhaustion guard against oversized proposal floods
+        if len(proposals) > self.MAX_PROPOSALS_PER_BATCH:
+            excess = proposals[self.MAX_PROPOSALS_PER_BATCH :]
+            proposals = proposals[: self.MAX_PROPOSALS_PER_BATCH]
+            for extra in excess:
+                rejected.append(
+                    (
+                        extra,
+                        [
+                            ComplianceViolation(
+                                rule_id=ComplianceRuleID.INV_10_NUMERIC_SANITY,
+                                account_id=mandate.account_id,
+                                day=snapshot.day,
+                                ticker=extra.ticker,
+                                message="Proposal batch size limit exceeded",
+                            )
+                        ],
+                    )
+                )
+
         for order in proposals:
             if order.proposal_id in seen_ids:
                 rejected.append(
@@ -746,13 +794,27 @@ class ComplianceGuardAgent:
             target_weights[t] = (pos_fin.get(t, 0.0) * prices[t]) / nav_fin
         target_weights["CASH"] = cash_fin / nav_fin
 
+        post_ok = len(final_viols) == 0
+        approval_tok = (
+            issue_approval_token(
+                signing_key=self._signing_key,
+                mandate=mandate,
+                day=snapshot.day,
+                approved_orders=approved,
+                ttl_seconds=self._approval_ttl_seconds,
+            )
+            if (post_ok and approved)
+            else None
+        )
+
         return ComplianceDecision(
             account_id=mandate.account_id,
             day=snapshot.day,
             approved_orders=approved,
             rejected_orders=rejected,
             remediation_orders=remediation_orders,
-            post_trade_compliant=(len(final_viols) == 0),
+            post_trade_compliant=post_ok,
             post_trade_violations=final_viols,
             target_weights=target_weights,
+            approval_token=approval_tok,
         )

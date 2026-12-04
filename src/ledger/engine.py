@@ -1,13 +1,15 @@
-"""Execution & Atomic Double-Entry Ledger Agent with SHA-256 hash chain & HMAC checkpoints."""
+"""Execution & Atomic Double-Entry Ledger Agent with signed approval verification & audit chaining."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import math
 import os
 import threading
+import uuid
 from typing import Callable, Dict, List, Optional, Set
 
 from src.agents.base import MarketIntelligenceReport
@@ -17,14 +19,17 @@ from src.domain.models import (
     AssetSpec,
     AuditCheckpoint,
     AuditRecord,
+    ClientMandate,
     ComplianceDecision,
     Fill,
     MarketSnapshot,
 )
+from src.security import redact_secrets
+from src.security.tokens import verify_approval_token
 
 
 class ExecutionLedgerAgent:
-    """Executes approved orders atomically with per-account locking, idempotency, and audit integrity.
+    """Executes compliance-signed orders atomically with per-account locking and audit integrity.
 
     Concurrency note:
         Account-level `RLock`s and `_audit_lock` guarantee thread-safe in-process
@@ -36,24 +41,29 @@ class ExecutionLedgerAgent:
         self,
         universe: List[AssetSpec],
         hmac_key: bytes | None = None,
+        compliance_hmac_key: bytes | None = None,
         checkpoint_interval: int = 500,
     ) -> None:
         self.asset_map: Dict[str, AssetSpec] = {a.ticker: a for a in universe}
         self.tickers: List[str] = [a.ticker for a in universe]
         self._processed_idempotency_keys: Set[str] = set()
+        self._consumed_auth_tokens: Set[str] = set()
         self.audit_log: List[AuditRecord] = []
         self.checkpoints: List[AuditCheckpoint] = []
         self._last_hash: str = "0" * 64
         self._seq: int = 0
         self._checkpoint_interval = max(1, checkpoint_interval)
-        # Runtime HMAC secret for checkpoint signing (explicitly documented as in-memory)
         self._hmac_key: bytes = hmac_key if hmac_key is not None else os.urandom(32)
+        self._compliance_hmac_key: bytes = (
+            compliance_hmac_key if compliance_hmac_key is not None else os.urandom(32)
+        )
         self._account_locks: Dict[str, threading.RLock] = {}
         self._registry_lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self.total_fills: int = 0
         self.duplicate_attempts_blocked: int = 0
         self.rollbacks_triggered: int = 0
+        self.security_rejections: int = 0
 
     def _get_account_lock(self, account_id: str) -> threading.RLock:
         with self._registry_lock:
@@ -67,6 +77,8 @@ class ExecutionLedgerAgent:
     def _canonical_record_hash(
         seq: int,
         day: int,
+        timestamp_utc: str,
+        correlation_id: str,
         account_id: str,
         event_type: str,
         payload_summary: str,
@@ -77,6 +89,8 @@ class ExecutionLedgerAgent:
             {
                 "seq": seq,
                 "day": day,
+                "timestamp_utc": timestamp_utc,
+                "correlation_id": correlation_id,
                 "account_id": account_id,
                 "event_type": event_type,
                 "payload_summary": payload_summary,
@@ -117,18 +131,37 @@ class ExecutionLedgerAgent:
             self.checkpoints.append(cp)
             return cp
 
-    def _append_audit(self, day: int, account_id: str, event_type: str, summary: str) -> None:
+    def _append_audit(
+        self,
+        day: int,
+        account_id: str,
+        event_type: str,
+        summary: str,
+        correlation_id: str | None = None,
+    ) -> None:
+        safe_summary = redact_secrets(summary)[:1024]
+        corr_id = correlation_id or uuid.uuid4().hex[:16]
+        ts_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         with self._audit_lock:
             rec_hash = self._canonical_record_hash(
-                self._seq, day, account_id, event_type, summary, self._last_hash
+                self._seq,
+                day,
+                ts_utc,
+                corr_id,
+                account_id,
+                event_type,
+                safe_summary,
+                self._last_hash,
             )
             self.audit_log.append(
                 AuditRecord(
                     seq=self._seq,
                     day=day,
+                    timestamp_utc=ts_utc,
+                    correlation_id=corr_id,
                     account_id=account_id,
                     event_type=event_type,
-                    payload_summary=summary,
+                    payload_summary=safe_summary,
                     prev_hash=self._last_hash,
                     record_hash=rec_hash,
                 )
@@ -156,6 +189,8 @@ class ExecutionLedgerAgent:
             expected = self._canonical_record_hash(
                 rec.seq,
                 rec.day,
+                rec.timestamp_utc,
+                rec.correlation_id,
                 rec.account_id,
                 rec.event_type,
                 rec.payload_summary,
@@ -165,7 +200,6 @@ class ExecutionLedgerAgent:
                 return False
             prev = rec.record_hash
 
-        # Verify HMAC checkpoints match exact historical chain positions
         for idx, cp in enumerate(self.checkpoints):
             if cp.checkpoint_seq != idx:
                 return False
@@ -227,15 +261,29 @@ class ExecutionLedgerAgent:
                 )
             return div_cash
 
+    def _reject_security(
+        self,
+        day: int,
+        account_id: str,
+        reason: str,
+        corr_id: str,
+    ) -> List[Fill]:
+        self.security_rejections += 1
+        self._append_audit(day, account_id, "SECURITY_VIOLATION", reason, correlation_id=corr_id)
+        return []
+
     def execute_batch(
         self,
         state: AccountState,
         decision: ComplianceDecision,
         market_report: MarketIntelligenceReport,
         snapshot: MarketSnapshot,
+        mandate: ClientMandate | None = None,
         post_commit_hook: Optional[Callable[[], None]] = None,
+        now_epoch: int | None = None,
     ) -> List[Fill]:
-        """Atomically execute ComplianceGuard-approved orders with full rollback on any failure."""
+        """Atomically execute ComplianceGuard-signed orders with fail-closed token verification."""
+        corr_id = uuid.uuid4().hex[:16]
         with self._get_account_lock(state.account_id):
             if decision.rejected_orders:
                 rules = ",".join(
@@ -248,11 +296,51 @@ class ExecutionLedgerAgent:
                     state.account_id,
                     "COMPLIANCE_REJECT",
                     f"count={len(decision.rejected_orders)},rules=[{rules}]",
+                    correlation_id=corr_id,
                 )
 
             orders = decision.approved_orders
             if not orders:
                 return []
+
+            # Fail-closed zero-trust boundary checks before touching any account state
+            if decision.account_id != state.account_id:
+                return self._reject_security(
+                    snapshot.day, state.account_id, "DECISION_ACCOUNT_MISMATCH", corr_id
+                )
+            if decision.day != snapshot.day:
+                return self._reject_security(
+                    snapshot.day, state.account_id, "DECISION_DAY_MISMATCH", corr_id
+                )
+            if not decision.post_trade_compliant:
+                return self._reject_security(
+                    snapshot.day, state.account_id, "NON_COMPLIANT_DECISION_BLOCKED", corr_id
+                )
+            if decision.approval_token is None:
+                return self._reject_security(
+                    snapshot.day, state.account_id, "MISSING_APPROVAL_TOKEN", corr_id
+                )
+
+            tok = decision.approval_token
+            if tok.auth_id in self._consumed_auth_tokens:
+                return self._reject_security(
+                    snapshot.day,
+                    state.account_id,
+                    f"APPROVAL_TOKEN_REPLAY:{tok.auth_id}",
+                    corr_id,
+                )
+
+            ok_tok, tok_reason = verify_approval_token(
+                token=tok,
+                signing_key=self._compliance_hmac_key,
+                account_id=state.account_id,
+                day=snapshot.day,
+                approved_orders=orders,
+                mandate=mandate,
+                now_epoch=now_epoch,
+            )
+            if not ok_tok:
+                return self._reject_security(snapshot.day, state.account_id, tok_reason, corr_id)
 
             backup_cash = state.cash
             backup_positions = dict(state.positions)
@@ -274,6 +362,9 @@ class ExecutionLedgerAgent:
                 total_cost = 0.0
 
                 for order in ordered:
+                    if order.account_id != state.account_id or order.day != snapshot.day:
+                        raise ValueError("Order account_id/day mismatch inside approved batch")
+
                     idem_key = f"{snapshot.day}:{state.account_id}:{order.proposal_id}"
                     if idem_key in self._processed_idempotency_keys or idem_key in staged_keys:
                         self.duplicate_attempts_blocked += 1
@@ -359,10 +450,11 @@ class ExecutionLedgerAgent:
                         snapshot.day,
                         state.account_id,
                         "EXECUTION_COMMIT",
-                        f"fills={len(fills)},sell={gross_sell:.2f},buy={gross_buy:.2f},fees={total_cost:.2f}",
+                        f"fills={len(fills)},sell={gross_sell:.2f},buy={gross_buy:.2f},fees={total_cost:.2f},auth={tok.auth_id}",
+                        correlation_id=corr_id,
                     )
-                # Commit idempotency keys & fill counter ONLY after audit append succeeds
                 self._processed_idempotency_keys.update(staged_keys)
+                self._consumed_auth_tokens.add(tok.auth_id)
                 self.total_fills += len(fills)
                 return fills
 
@@ -376,7 +468,8 @@ class ExecutionLedgerAgent:
                     snapshot.day,
                     state.account_id,
                     "ATOMIC_ROLLBACK",
-                    f"reason={str(exc)}",
+                    f"reason={redact_secrets(str(exc))}",
+                    correlation_id=corr_id,
                 )
                 return []
 

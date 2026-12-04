@@ -41,6 +41,7 @@ from src.domain.oracle import IndependentComplianceOracle
 from src.ledger.engine import ExecutionLedgerAgent
 from src.market.simulator import MarketSimulator
 from src.market.universe import build_default_universe
+from src.security.tokens import issue_approval_token
 
 
 def _make_clean_snapshot(day: int = 5, price: float = 100.0) -> MarketSnapshot:
@@ -207,11 +208,22 @@ def test_independent_oracle_detects_all_11_invariants() -> None:
     }.issubset(rules_hit)
 
 
+def _test_mandate(account_id: str) -> ClientMandate:
+    return ClientMandate(
+        account_id=account_id, client_name="Test", risk_profile=RiskProfile.BALANCED_GROWTH,
+        risk_aversion=4.0, max_risk_tier=4, min_credit_rating=CreditRating.BB,
+        max_single_asset_pct=0.9, max_sector_pct=0.9, min_cash_pct=0.01,
+        max_ex_ante_vol=0.3, max_var_95_daily=0.05, max_daily_turnover=1.5, max_adv_participation=0.2,
+    )
+
+
 def test_ledger_rollback_on_post_commit_hook_preserves_idempotency_for_retry() -> None:
     universe = build_default_universe()
-    ledger = ExecutionLedgerAgent(universe)
+    comp_key = b"prop-test-compliance-signing-key-32b"
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key)
     snap = _make_clean_snapshot(day=5)
     rep = MarketRegimeAgent(universe).process_snapshot(snap)
+    mandate = _test_mandate("ACCT_RETRY")
     state = AccountState(
         account_id="ACCT_RETRY", day=5, cash=50_000.0, positions={},
         initial_nav=50_000.0, nav=50_000.0, peak_nav=50_000.0,
@@ -224,20 +236,21 @@ def test_ledger_rollback_on_post_commit_hook_preserves_idempotency_for_retry() -
     dec = ComplianceDecision(
         account_id="ACCT_RETRY", day=5, approved_orders=[order],
         rejected_orders=[], remediation_orders=[], post_trade_compliant=True,
+        approval_token=issue_approval_token(comp_key, mandate, 5, [order]),
     )
 
     def fail_before_audit() -> None:
         raise RuntimeError("Simulated persistence/audit failure")
 
-    # Fails before audit -> rolls back cash, positions, AND staged idempotency key!
-    fills_fail = ledger.execute_batch(state, dec, rep, snap, post_commit_hook=fail_before_audit)
+    # Fails before audit -> rolls back cash, positions, AND staged idempotency key + auth token!
+    fills_fail = ledger.execute_batch(state, dec, rep, snap, mandate=mandate, post_commit_hook=fail_before_audit)
     assert fills_fail == []
     assert state.cash == 50_000.0
     assert state.positions == {}
     assert ledger.rollbacks_triggered == 1
 
-    # Retrying exact same proposal_id succeeds cleanly!
-    fills_ok = ledger.execute_batch(state, dec, rep, snap)
+    # Retrying exact same proposal_id & token succeeds cleanly!
+    fills_ok = ledger.execute_batch(state, dec, rep, snap, mandate=mandate)
     assert len(fills_ok) == 1
     assert state.positions["TBILL_3M"] == 100.0
     assert ledger.verify_audit_chain() is True
@@ -245,30 +258,32 @@ def test_ledger_rollback_on_post_commit_hook_preserves_idempotency_for_retry() -
 
 def test_concurrent_same_cash_spend_prevented_by_account_lock() -> None:
     universe = build_default_universe()
-    ledger = ExecutionLedgerAgent(universe)
+    comp_key = b"conc-test-compliance-signing-key-32b"
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key)
     snap = _make_clean_snapshot(day=7)
     rep = MarketRegimeAgent(universe).process_snapshot(snap)
+    mandate = _test_mandate("ACCT_CONC")
     state = AccountState(
         account_id="ACCT_CONC", day=7, cash=10_000.0, positions={},
         initial_nav=10_000.0, nav=10_000.0, peak_nav=10_000.0,
     )
 
     def make_dec(pid: str) -> ComplianceDecision:
+        o = OrderProposal(
+            proposal_id=pid, account_id="ACCT_CONC", day=7,
+            proposer_agent="Quant", ticker="SOV_2Y", side=OrderSide.BUY,
+            quantity=80.0, estimated_price=100.0,
+        )
         return ComplianceDecision(
             account_id="ACCT_CONC", day=7,
-            approved_orders=[
-                OrderProposal(
-                    proposal_id=pid, account_id="ACCT_CONC", day=7,
-                    proposer_agent="Quant", ticker="SOV_2Y", side=OrderSide.BUY,
-                    quantity=80.0, estimated_price=100.0,  # ~$8,000 each
-                )
-            ],
+            approved_orders=[o],
             rejected_orders=[], remediation_orders=[], post_trade_compliant=True,
+            approval_token=issue_approval_token(comp_key, mandate, 7, [o]),
         )
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        f1 = pool.submit(ledger.execute_batch, state, make_dec("C1"), rep, snap)
-        f2 = pool.submit(ledger.execute_batch, state, make_dec("C2"), rep, snap)
+        f1 = pool.submit(ledger.execute_batch, state, make_dec("C1"), rep, snap, mandate)
+        f2 = pool.submit(ledger.execute_batch, state, make_dec("C2"), rep, snap, mandate)
         res1, res2 = f1.result(), f2.result()
 
     # Exactly one $8,000 order succeeds; the second sees insufficient cash & rolls back!
@@ -279,28 +294,30 @@ def test_concurrent_same_cash_spend_prevented_by_account_lock() -> None:
 
 def test_audit_chain_detects_modification_deletion_reordering_and_hmac_forgery() -> None:
     universe = build_default_universe()
-    ledger = ExecutionLedgerAgent(universe, checkpoint_interval=2)
+    comp_key = b"audt-test-compliance-signing-key-32b"
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key, checkpoint_interval=2)
     assert ledger.verify_audit_chain() is True  # Empty log valid
 
     snap = _make_clean_snapshot(day=1)
     rep = MarketRegimeAgent(universe).process_snapshot(snap)
+    mandate = _test_mandate("ACCT_SEC")
     state = AccountState(
         account_id="ACCT_SEC", day=1, cash=100_000.0, positions={},
         initial_nav=100_000.0, nav=100_000.0, peak_nav=100_000.0,
     )
     for k in range(3):
+        o = OrderProposal(
+            proposal_id=f"S{k}", account_id="ACCT_SEC", day=1,
+            proposer_agent="Quant", ticker="TBILL_3M", side=OrderSide.BUY,
+            quantity=10.0, estimated_price=100.0,
+        )
         dec = ComplianceDecision(
             account_id="ACCT_SEC", day=1,
-            approved_orders=[
-                OrderProposal(
-                    proposal_id=f"S{k}", account_id="ACCT_SEC", day=1,
-                    proposer_agent="Quant", ticker="TBILL_3M", side=OrderSide.BUY,
-                    quantity=10.0, estimated_price=100.0,
-                )
-            ],
+            approved_orders=[o],
             rejected_orders=[], remediation_orders=[], post_trade_compliant=True,
+            approval_token=issue_approval_token(comp_key, mandate, 1, [o]),
         )
-        ledger.execute_batch(state, dec, rep, snap)
+        ledger.execute_batch(state, dec, rep, snap, mandate=mandate)
 
     assert len(ledger.audit_log) == 3
     assert len(ledger.checkpoints) == 1
@@ -330,7 +347,8 @@ def test_audit_chain_detects_modification_deletion_reordering_and_hmac_forgery()
     for rec in ledger.audit_log:
         rec.prev_hash = prev
         rec.record_hash = ledger._canonical_record_hash(
-            rec.seq, rec.day, rec.account_id, rec.event_type, rec.payload_summary, prev
+            rec.seq, rec.day, rec.timestamp_utc, rec.correlation_id,
+            rec.account_id, rec.event_type, rec.payload_summary, prev
         )
         prev = rec.record_hash
     assert ledger.verify_audit_chain() is False
@@ -339,8 +357,9 @@ def test_audit_chain_detects_modification_deletion_reordering_and_hmac_forgery()
 def test_randomized_property_invariants_across_100_trials() -> None:
     """Property-based stress test over 100 randomized mandates, portfolios, and rogue orders."""
     universe = build_default_universe()
-    guard = ComplianceGuardAgent(universe)
-    ledger = ExecutionLedgerAgent(universe)
+    comp_key = b"fuzz-test-compliance-signing-key-32b"
+    guard = ComplianceGuardAgent(universe, signing_key=comp_key)
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key)
     rng = np.random.default_rng(2026)
 
     for trial in range(100):
@@ -408,7 +427,7 @@ def test_randomized_property_invariants_across_100_trials() -> None:
             )
 
         decision = guard.verify_and_gate(proposals, mandate, state, rep, snap)
-        fills = ledger.execute_batch(state, decision, rep, snap)
+        fills = ledger.execute_batch(state, decision, rep, snap, mandate=mandate)
 
         # Properties 1, 2, 5, 6, 7, 8:
         assert state.cash >= -1e-6 and math.isfinite(state.cash)
@@ -433,9 +452,11 @@ def test_randomized_property_invariants_across_100_trials() -> None:
 
 def test_ledger_rejects_overdraft_withdrawal_and_invalid_price() -> None:
     universe = build_default_universe()
-    ledger = ExecutionLedgerAgent(universe)
+    comp_key = b"over-test-compliance-signing-key-32b"
+    ledger = ExecutionLedgerAgent(universe, compliance_hmac_key=comp_key)
     snap = _make_clean_snapshot(day=2)
     rep = MarketRegimeAgent(universe).process_snapshot(snap)
+    mandate = _test_mandate("ACCT_WD")
     state = AccountState(
         account_id="ACCT_WD", day=2, cash=1_000.0, positions={},
         initial_nav=1_000.0, nav=1_000.0, peak_nav=1_000.0,
@@ -445,18 +466,18 @@ def test_ledger_rejects_overdraft_withdrawal_and_invalid_price() -> None:
 
     # Zero/negative sanitized price triggers atomic rollback
     rep.sanitized_prices["TBILL_3M"] = 0.0
+    o = OrderProposal(
+        proposal_id="BADP", account_id="ACCT_WD", day=2,
+        proposer_agent="Test", ticker="TBILL_3M", side=OrderSide.BUY,
+        quantity=5.0, estimated_price=100.0,
+    )
     dec = ComplianceDecision(
         account_id="ACCT_WD", day=2,
-        approved_orders=[
-            OrderProposal(
-                proposal_id="BADP", account_id="ACCT_WD", day=2,
-                proposer_agent="Test", ticker="TBILL_3M", side=OrderSide.BUY,
-                quantity=5.0, estimated_price=100.0,
-            )
-        ],
+        approved_orders=[o],
         rejected_orders=[], remediation_orders=[], post_trade_compliant=True,
+        approval_token=issue_approval_token(comp_key, mandate, 2, [o]),
     )
-    fills = ledger.execute_batch(state, dec, rep, snap)
+    fills = ledger.execute_batch(state, dec, rep, snap, mandate=mandate)
     assert fills == []
     assert state.cash == 1_000.0
     assert ledger.rollbacks_triggered == 1

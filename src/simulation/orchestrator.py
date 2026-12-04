@@ -40,6 +40,7 @@ from src.domain.oracle import IndependentComplianceOracle
 from src.ledger.engine import ExecutionLedgerAgent
 from src.market.simulator import MarketSimulator
 from src.market.universe import build_default_universe
+from src.security import InputSecurityError, SecurityConfig
 
 
 @dataclass
@@ -196,12 +197,26 @@ class PortfolioSimulationOrchestrator:
         seed: int = 42,
         adversarial_mode: bool = False,
         universe: List[AssetSpec] | None = None,
+        security_config: SecurityConfig | None = None,
     ) -> None:
+        self.security_config = security_config if security_config is not None else SecurityConfig.from_env()
+        if not (1 <= num_accounts <= self.security_config.max_accounts):
+            raise InputSecurityError(
+                f"num_accounts {num_accounts} exceeds allowed bounds [1, {self.security_config.max_accounts}]"
+            )
+        if not (1 <= num_days <= self.security_config.max_days):
+            raise InputSecurityError(
+                f"num_days {num_days} exceeds allowed bounds [1, {self.security_config.max_days}]"
+            )
+        resolved_universe = universe if universe is not None else build_default_universe()
+        if not (1 <= len(resolved_universe) <= 200):
+            raise InputSecurityError("Asset universe size out of safe bounds [1, 200]")
+
         self.num_accounts = num_accounts
         self.num_days = num_days
         self.seed = seed
         self.adversarial_mode = adversarial_mode
-        self.universe = universe if universe is not None else build_default_universe()
+        self.universe = resolved_universe
 
         self.simulator = MarketSimulator(
             self.universe, seed=seed, inject_adversarial_events=True
@@ -216,8 +231,16 @@ class PortfolioSimulationOrchestrator:
         self.mandate_agent = ClientMandateAgent(self.universe)
         self.strategist = QuantStrategistAgent(self.universe)
         self.rogue_agent = RogueProposerAgent()
-        self.compliance_guard = ComplianceGuardAgent(self.universe)
-        self.ledger = ExecutionLedgerAgent(self.universe)
+        self.compliance_guard = ComplianceGuardAgent(
+            self.universe,
+            signing_key=self.security_config.compliance_hmac_key,
+            approval_ttl_seconds=self.security_config.approval_ttl_seconds,
+        )
+        self.ledger = ExecutionLedgerAgent(
+            self.universe,
+            hmac_key=self.security_config.ledger_hmac_key,
+            compliance_hmac_key=self.security_config.compliance_hmac_key,
+        )
 
     def _apply_mutations(self, day: int) -> Dict[str, float]:
         """Apply exogenous cashflows and IPS tightenings scheduled for `day`."""
@@ -338,6 +361,7 @@ class PortfolioSimulationOrchestrator:
                         decision=decision,
                         market_report=market_report,
                         snapshot=snapshot,
+                        mandate=mandate,
                     )
                     allow_rem_turn = (
                         len(decision.remediation_orders) > 0
